@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.pyc
+
+# Build artifacts
+build/
+dist/
+*.spec
+
+# Native test/build output (syncinput.dll is kept so the exe can be built without MinGW)
+native/probe.exe
+native/*.obj
+
+# User data / runtime
+settings.json
+macros/
+*.log
+
+# OS
+Thumbs.db
+desktop.ini
