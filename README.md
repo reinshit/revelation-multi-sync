@@ -16,7 +16,7 @@ Everything else uses the standard library (`tkinter`, `ctypes`).
 ## Running
 
 ```powershell
-cd "F:\claude dump\Ai\rea\autosync_py"; python main.py
+python main.py
 ```
 
 By default the app asks for Administrator rights via UAC (recommended, and
