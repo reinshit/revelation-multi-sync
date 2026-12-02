@@ -23,7 +23,7 @@ By default the app asks for Administrator rights via UAC (recommended, and
 required if the game itself runs as Administrator). To run without elevation:
 
 ```powershell
-cd "F:\claude dump\Ai\rea\autosync_py"; python main.py --no-admin
+python main.py --no-admin
 ```
 
 You can also double-click **`Revelation Multi Sync (Admin).bat`**.
@@ -49,14 +49,14 @@ few of the process's own Windows input calls. The master window is not injected.
 Build the DLL once (needs 64-bit MinGW `gcc` on PATH):
 
 ```powershell
-cd "F:\claude dump\Ai\rea\autosync_py"; powershell native\build.ps1
+powershell native\build.ps1
 ```
 
 Before you wire up full sync, you can verify the DLL loads into the game without
 crashing it (no clicks are sent):
 
 ```powershell
-cd "F:\claude dump\Ai\rea\autosync_py"; python inject_test.py "Revelation Mobile"
+python inject_test.py "Revelation Mobile"
 ```
 
 Notes:
@@ -73,7 +73,7 @@ To give the app to someone who does not have Python, build a single standalone
 `.exe` (needs `pip install pyinstaller` and the DLL already built):
 
 ```powershell
-cd "F:\claude dump\Ai\rea\autosync_py"; powershell build_exe.ps1
+powershell build_exe.ps1
 ```
 
 The result is `dist\Revelation Multi Sync.exe` (~13 MB). Your friend just runs
@@ -105,16 +105,9 @@ Global hotkeys:
 ## Tests
 
 ```powershell
-cd "F:\claude dump\Ai\rea\autosync_py"; python -m unittest discover -s tests -v
+python -m unittest discover -s tests -v
 ```
 
 The end-to-end tests spin up fake game windows (`native\probe.exe`, which reads
 input the way a game does) and post messages to them; they never move your real
 mouse or type keys.
-
-## Disclaimer
-
-For personal use only. This tool injects a DLL into each game process to mirror
-input across windows for multi-boxing. It may violate the game's Terms of
-Service and can trigger anti-cheat (NetEase). Use at your own risk — the author
-is not responsible for any account action taken against you.
