@@ -17,25 +17,49 @@ from .macro import Player, list_macros, load_macro, save_macro
 from .sync import SyncEngine
 from .thumbs import ThumbnailViewer
 from .windows import CaptionRenamer, GameWindow, find_game_windows
+from .accounts import AccountStore
+from . import login
+from . import lightweight
 
 APP_NAME = "Revelation Multi Sync"
 HOTKEY_HELP = "Hotkeys:  Ctrl+Alt+S sync   ·   Ctrl+Alt+R record   ·   Ctrl+Alt+X stop"
 
 # Row colors for the window list
-ROW_BG = "#242731"
-ROW_SEL = "#2b4a7e"
-ROW_HOVER = "#2c3040"
-CARD = "#1f222a"
+ROW_BG = "#23252e"
+ROW_SEL = "#332c5c"       # violet-tinted selection
+ROW_HOVER = "#2a2d39"
+CARD = "#1e2029"
 MUTED = "#8b8f9a"
 OK = "#46c08a"
 WARN = "#e0a84a"
-ACCENT = "#3a7afe"
+ACCENT = "#7c5cff"        # modern violet (was blue)
+ACCENT_HOVER = "#6a46f0"
+
+
+def _apply_modern_theme() -> None:
+    """Dark mode with a modern violet accent instead of customtkinter's default blue."""
+    ctk.set_appearance_mode("dark")
+    ctk.set_default_color_theme("blue")
+    acc, acch = [ACCENT, ACCENT], [ACCENT_HOVER, ACCENT_HOVER]
+    t = ctk.ThemeManager.theme
+    recolor = {
+        "CTkButton": ("fg_color", "hover_color"),
+        "CTkCheckBox": ("fg_color", "hover_color"),
+        "CTkOptionMenu": ("fg_color", "button_color", "button_hover_color"),
+        "CTkSegmentedButton": ("selected_color", "selected_hover_color"),
+    }
+    for widget, keys in recolor.items():
+        d = t.get(widget, {})
+        for key in keys:
+            if key in d:
+                d[key] = acch if ("hover" in key or key == "button_color") else acc
+    if "progress_color" in t.get("CTkSwitch", {}):
+        t["CTkSwitch"]["progress_color"] = acc
 
 
 class App:
     def __init__(self, root: ctk.CTk) -> None:
-        ctk.set_appearance_mode("dark")
-        ctk.set_default_color_theme("blue")
+        _apply_modern_theme()
         self.root = root
         root.title(APP_NAME + ("   ·   Administrator" if win32.is_admin() else ""))
         root.geometry("1020x660")
@@ -56,6 +80,18 @@ class App:
         self.rows: dict[int, dict] = {}
         self.player: Player | None = None
         self._last_check = 0.0
+        try:
+            self.accounts = AccountStore().load()
+        except Exception:
+            self.accounts = AccountStore()
+        self.acct_rows: dict = {}
+        self._launch_threads: dict = {}
+        # Lite / performance state
+        self.lite_ctl: dict = {}            # pid -> LiteController
+        self.lite_rows: dict = {}
+        self.lite_hidden: set = set()
+        self.lite_suspended: set = set()
+        self._lite_injecting: set = set()
 
         self.include_all = tk.BooleanVar(value=self.settings["include_all_windows"])
         self.filter_var = tk.StringVar(value=self.settings["title_filter"])
@@ -83,36 +119,33 @@ class App:
         bar.grid_propagate(False)
         ctk.CTkLabel(bar, text="⟳  " + APP_NAME, font=ctk.CTkFont(size=15, weight="bold")).pack(
             side="left", padx=(16, 20))
-        ctk.CTkButton(bar, text="Scan", width=72, command=self.refresh).pack(side="left", padx=4, pady=10)
-        ctk.CTkButton(bar, text="Set master", width=92, command=self.set_master_from_selection).pack(
-            side="left", padx=4)
-        ctk.CTkButton(bar, text="Thumbnails", width=96, fg_color="transparent", border_width=1,
-                      command=self.open_thumbnails).pack(side="left", padx=4)
-        ctk.CTkSwitch(bar, text="All windows", variable=self.include_all,
-                      command=self.refresh).pack(side="left", padx=(16, 6))
-        ctk.CTkEntry(bar, textvariable=self.filter_var, placeholder_text="Filter title…",
-                     width=150).pack(side="left", padx=6)
-        self.filter_entry_hint = True
         if not win32.is_admin():
             ctk.CTkButton(bar, text="Run as Admin", width=110, fg_color="#7a4d16",
                           hover_color="#935d1b", command=self.relaunch_admin).pack(side="right", padx=16)
 
-        # Body: window list | tabs
+        # Body: nav sidebar | window list | content page
         body = ctk.CTkFrame(self.root, fg_color="transparent")
         body.grid(row=1, column=0, sticky="nsew", padx=12, pady=(10, 6))
-        body.grid_columnconfigure(0, weight=3)
-        body.grid_columnconfigure(1, weight=2)
+        body.grid_columnconfigure(0, weight=0)   # nav sidebar (fixed)
+        body.grid_columnconfigure(1, weight=3)   # window list (hidden on Accounts)
+        body.grid_columnconfigure(2, weight=2)   # content page
         body.grid_rowconfigure(0, weight=1)
+        self._body = body
 
-        self._build_window_list(body)
+        self._build_nav(body)
 
-        tabs = ctk.CTkTabview(body, fg_color=CARD, segmented_button_selected_color=ACCENT)
-        tabs.grid(row=0, column=1, sticky="nsew", padx=(10, 0))
-        for name in ("Sync", "Macro", "Layout"):
-            tabs.add(name)
-        self._build_sync_tab(tabs.tab("Sync"))
-        self._build_macro_tab(tabs.tab("Macro"))
-        self._build_layout_tab(tabs.tab("Layout"))
+        self.winlist_wrap = ctk.CTkFrame(body, fg_color=CARD)
+        self._build_window_list(self.winlist_wrap)
+
+        self.pages: dict = {}
+        for name in ("Accounts", "Sync", "Macro", "Performance", "Layout"):
+            self.pages[name] = ctk.CTkFrame(body, fg_color=CARD)
+        self._build_accounts_tab(self.pages["Accounts"])
+        self._build_sync_tab(self.pages["Sync"])
+        self._build_macro_tab(self.pages["Macro"])
+        self._build_lite_tab(self.pages["Performance"])
+        self._build_layout_tab(self.pages["Layout"])
+        self._show_page("Accounts")
 
         # Log
         logwrap = ctk.CTkFrame(self.root, fg_color=CARD)
@@ -124,9 +157,7 @@ class App:
         self.log_text.pack(fill="x", padx=8, pady=(0, 8))
         self.log_text.configure(state="disabled")
 
-    def _build_window_list(self, parent) -> None:
-        wrap = ctk.CTkFrame(parent, fg_color=CARD)
-        wrap.grid(row=0, column=0, sticky="nsew")
+    def _build_window_list(self, wrap) -> None:
         header = ctk.CTkFrame(wrap, fg_color="transparent")
         header.pack(fill="x", padx=12, pady=(10, 2))
         ctk.CTkLabel(header, text="WINDOWS", text_color=MUTED,
@@ -135,6 +166,35 @@ class App:
         self.count_label.pack(side="right")
         self.list_frame = ctk.CTkScrollableFrame(wrap, fg_color="transparent")
         self.list_frame.pack(fill="both", expand=True, padx=6, pady=(0, 8))
+
+    def _build_nav(self, parent) -> None:
+        nav = ctk.CTkFrame(parent, fg_color=CARD, width=150, corner_radius=12)
+        nav.grid(row=0, column=0, sticky="nsew", padx=(0, 10))
+        nav.grid_propagate(False)
+        ctk.CTkLabel(nav, text="MENU", text_color=MUTED,
+                     font=ctk.CTkFont(size=11, weight="bold")).pack(anchor="w", padx=14, pady=(14, 8))
+        self.nav_buttons: dict = {}
+        for name in ("Accounts", "Sync", "Macro", "Performance", "Layout"):
+            btn = ctk.CTkButton(nav, text=name, anchor="w", height=38, corner_radius=8,
+                                fg_color="transparent", hover_color=ROW_HOVER,
+                                command=lambda n=name: self._show_page(n))
+            btn.pack(fill="x", padx=8, pady=3)
+            self.nav_buttons[name] = btn
+
+    def _show_page(self, name: str) -> None:
+        for n, frame in self.pages.items():
+            if n == name:
+                frame.grid(row=0, column=2, sticky="nsew")
+            else:
+                frame.grid_remove()
+        if name in ("Accounts", "Performance"):
+            self.winlist_wrap.grid_remove()
+            self._body.grid_columnconfigure(1, weight=0)
+        else:
+            self._body.grid_columnconfigure(1, weight=3)
+            self.winlist_wrap.grid(row=0, column=1, sticky="nsew", padx=(0, 10))
+        for n, btn in self.nav_buttons.items():
+            btn.configure(fg_color=ACCENT if n == name else "transparent")
 
     def _add_row(self, window: GameWindow) -> None:
         selected = window.hwnd == self._selected_hwnd
@@ -167,9 +227,25 @@ class App:
 
     def _build_sync_tab(self, frame) -> None:
         pad = {"padx": 14}
+        # Window controls (moved here from the top toolbar)
+        ctrl = ctk.CTkFrame(frame, fg_color="transparent")
+        ctrl.pack(fill="x", padx=12, pady=(12, 2))
+        ctk.CTkButton(ctrl, text="Scan", width=60, command=self.refresh).pack(side="left", padx=(0, 4))
+        ctk.CTkButton(ctrl, text="Set master", width=90,
+                      command=self.set_master_from_selection).pack(side="left", padx=4)
+        ctk.CTkButton(ctrl, text="Thumbnails", width=92, fg_color="transparent", border_width=1,
+                      command=self.open_thumbnails).pack(side="left", padx=4)
+        filt = ctk.CTkFrame(frame, fg_color="transparent")
+        filt.pack(fill="x", padx=12, pady=(0, 8))
+        ctk.CTkSwitch(filt, text="All windows", variable=self.include_all,
+                      command=self.refresh).pack(side="left")
+        ctk.CTkEntry(filt, textvariable=self.filter_var, placeholder_text="Filter title…").pack(
+            side="left", fill="x", expand=True, padx=(10, 0))
+        self.filter_entry_hint = True
+
         self.master_label = ctk.CTkLabel(frame, text="Master:  —", anchor="w",
                                          font=ctk.CTkFont(size=14, weight="bold"))
-        self.master_label.pack(fill="x", pady=(14, 0), **pad)
+        self.master_label.pack(fill="x", pady=(8, 0), **pad)
         self.slave_label = ctk.CTkLabel(frame, text="Slaves:  0", anchor="w", text_color=MUTED)
         self.slave_label.pack(fill="x", pady=(2, 12), **pad)
         self.sync_button = ctk.CTkButton(frame, text="Start Sync", height=40,
@@ -255,6 +331,400 @@ class App:
         ctk.CTkButton(rn, text="Restore names", fg_color="transparent", border_width=1,
                       command=self.restore_names).pack(side="left", expand=True, fill="x", padx=(4, 0))
 
+    # --- Accounts tab ---------------------------------------------------------------
+    def _build_accounts_tab(self, frame) -> None:
+        top = ctk.CTkFrame(frame, fg_color="transparent")
+        top.pack(fill="x", padx=12, pady=(12, 6))
+        ctk.CTkButton(top, text="+ Add", width=66, command=lambda: self._account_dialog()).pack(side="left")
+        ctk.CTkButton(top, text="Launch All", width=92, command=self._launch_all).pack(side="left", padx=6)
+        self.acct_window_var = tk.StringVar(value="hidden")
+        ctk.CTkOptionMenu(top, values=["hidden", "show", "headless"],
+                          variable=self.acct_window_var, width=100).pack(side="right")
+        ctk.CTkLabel(top, text="Window", text_color=MUTED).pack(side="right", padx=(0, 6))
+        self.acct_list = ctk.CTkScrollableFrame(frame, fg_color="transparent")
+        self.acct_list.pack(fill="both", expand=True, padx=8, pady=(0, 6))
+        ctk.CTkLabel(frame, wraplength=300, justify="left", text_color=MUTED, text=(
+            "Zing accounts. Each row logs in just that account; Launch All runs them one by one. "
+            "After Launch, click More → Login by Zing in the game yourself — the rest is automatic."
+        )).pack(anchor="w", padx=12, pady=(0, 10))
+        self._render_accounts()
+
+    def _render_accounts(self) -> None:
+        for child in self.acct_list.winfo_children():
+            child.destroy()
+        self.acct_rows = {}
+        accts = self.accounts.list()
+        if not accts:
+            ctk.CTkLabel(self.acct_list, text="No accounts yet — click “+ Add”.",
+                         text_color=MUTED).pack(pady=24)
+            return
+        for acct in accts:
+            self._add_account_row(acct)
+
+    def _add_account_row(self, acct: dict) -> None:
+        name = acct["name"]
+        row = ctk.CTkFrame(self.acct_list, fg_color=ROW_BG, corner_radius=8)
+        row.pack(fill="x", pady=3, padx=2)
+        row.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(row, text=name, anchor="w", font=ctk.CTkFont(size=13, weight="bold")).grid(
+            row=0, column=0, sticky="w", padx=12, pady=(8, 0))
+        ctk.CTkLabel(row, text=f"{acct['user']}  ·  slot {acct['cid']}", anchor="w",
+                     text_color=MUTED, font=ctk.CTkFont(size=11)).grid(
+            row=1, column=0, sticky="w", padx=12, pady=(0, 8))
+        status = ctk.CTkLabel(row, text="idle", text_color=MUTED, width=130, anchor="e",
+                              font=ctk.CTkFont(size=11))
+        status.grid(row=0, column=1, rowspan=2, padx=6)
+        launch = ctk.CTkButton(row, text="Launch", width=72,
+                               command=lambda n=name: self._launch_account(n))
+        launch.grid(row=0, column=2, rowspan=2, padx=4)
+        ctk.CTkButton(row, text="Edit", width=50, fg_color="transparent", border_width=1,
+                      command=lambda n=name: self._account_dialog(self.accounts.get(n))).grid(
+            row=0, column=3, rowspan=2, padx=2)
+        ctk.CTkButton(row, text="✕", width=30, fg_color="transparent", border_width=1,
+                      command=lambda n=name: self._delete_account(n)).grid(
+            row=0, column=4, rowspan=2, padx=(2, 8))
+        self.acct_rows[name] = {"frame": row, "status": status, "launch": launch}
+
+    def _account_dialog(self, existing: dict | None = None) -> None:
+        dlg = ctk.CTkToplevel(self.root)
+        dlg.title("Edit account" if existing else "Add account")
+        dlg.geometry("380x340")
+        dlg.transient(self.root)
+        try:
+            dlg.grab_set()
+        except tk.TclError:
+            pass
+        name_v = tk.StringVar(value=existing["name"] if existing else "")
+        user_v = tk.StringVar(value=existing["user"] if existing else "")
+        pass_v = tk.StringVar(value=existing["password"] if existing else "")
+        cid_v = tk.StringVar(value=str(existing["cid"]) if existing else str(self._next_cid()))
+        for label, var, secret in (("Name (label)", name_v, False), ("Zing username", user_v, False),
+                                   ("Password", pass_v, True), ("Slot / cid", cid_v, False)):
+            ctk.CTkLabel(dlg, text=label, anchor="w", text_color=MUTED).pack(fill="x", padx=18, pady=(10, 0))
+            ctk.CTkEntry(dlg, textvariable=var, show="•" if secret else "").pack(fill="x", padx=18)
+
+        def save():
+            nm, us, pw = name_v.get().strip(), user_v.get().strip(), pass_v.get()
+            try:
+                cid = int(cid_v.get())
+            except ValueError:
+                cid = 0
+            if not nm or not us:
+                messagebox.showwarning(APP_NAME, "Name and username are required.", parent=dlg)
+                return
+            try:
+                if existing:
+                    self.accounts.update(existing["name"], name=nm, user=us, password=pw, cid=cid)
+                else:
+                    self.accounts.add(nm, us, pw, cid)
+                self.accounts.save()
+            except ValueError as exc:
+                messagebox.showerror(APP_NAME, str(exc), parent=dlg)
+                return
+            dlg.destroy()
+            self._render_accounts()
+
+        btns = ctk.CTkFrame(dlg, fg_color="transparent")
+        btns.pack(fill="x", padx=18, pady=16)
+        ctk.CTkButton(btns, text="Save", command=save).pack(side="left", expand=True, fill="x", padx=(0, 4))
+        ctk.CTkButton(btns, text="Cancel", fg_color="transparent", border_width=1,
+                      command=dlg.destroy).pack(side="left", expand=True, fill="x", padx=(4, 0))
+
+    def _next_cid(self) -> int:
+        used = [a.get("cid", 0) for a in self.accounts.list()]
+        return (max(used) + 1) if used else 0
+
+    def _delete_account(self, name: str) -> None:
+        if messagebox.askyesno(APP_NAME, f"Delete account '{name}'?"):
+            self.accounts.delete(name)
+            self.accounts.save()
+            self._render_accounts()
+
+    def _set_acct_status(self, name: str, text: str, color: str = MUTED) -> None:
+        info = self.acct_rows.get(name)
+        if info:
+            try:
+                info["status"].configure(text=str(text)[:30], text_color=color)
+            except tk.TclError:
+                pass
+
+    def _set_launch_enabled(self, name: str, enabled: bool) -> None:
+        info = self.acct_rows.get(name)
+        if info:
+            try:
+                info["launch"].configure(state="normal" if enabled else "disabled")
+            except tk.TclError:
+                pass
+
+    def _launch_account(self, name: str) -> None:
+        acct = self.accounts.get(name)
+        if not acct:
+            return
+        thread = self._launch_threads.get(name)
+        if thread and thread.is_alive():
+            self.log(f"[{name}] already launching.")
+            return
+        self._set_acct_status(name, "launching…", WARN)
+        self._set_launch_enabled(name, False)
+        t = threading.Thread(target=self._login_worker,
+                             args=(dict(acct), self.acct_window_var.get()), daemon=True)
+        self._launch_threads[name] = t
+        t.start()
+
+    def _login_worker(self, acct: dict, window: str) -> None:
+        name = acct.get("name", "?")
+
+        def status(msg):
+            self.inbox.put(("acct_status", (name, msg)))
+            self.inbox.put(("log", f"[{name}] {msg}"))
+
+        ok = False
+        try:
+            ok = login.login_account(acct, window=window, method="zing", on_status=status)
+        except BaseException as exc:  # also catches a playwright SystemExit
+            self.inbox.put(("log", f"[{name}] error: {exc}"))
+        self.inbox.put(("acct_done", (name, bool(ok))))
+
+    def _launch_all(self) -> None:
+        accts = self.accounts.list()
+        if not accts:
+            self.log("No accounts to launch.")
+            return
+        thread = getattr(self, "_launch_all_thread", None)
+        if thread and thread.is_alive():
+            self.log("Launch All is already running.")
+            return
+        window = self.acct_window_var.get()
+        for acct in accts:
+            self._set_acct_status(acct["name"], "queued…", WARN)
+            self._set_launch_enabled(acct["name"], False)
+        self._launch_all_thread = threading.Thread(
+            target=self._launch_all_worker, args=([dict(a) for a in accts], window), daemon=True)
+        self._launch_all_thread.start()
+        self.log(f"Launch All: {len(accts)} account(s), one at a time.")
+
+    def _launch_all_worker(self, accts: list, window: str) -> None:
+        for acct in accts:
+            name = acct.get("name", "?")
+
+            def status(msg, n=name):
+                self.inbox.put(("acct_status", (n, msg)))
+                self.inbox.put(("log", f"[{n}] {msg}"))
+
+            ok = False
+            try:
+                ok = login.login_account(acct, window=window, method="zing", on_status=status)
+            except BaseException as exc:
+                self.inbox.put(("log", f"[{name}] error: {exc}"))
+            self.inbox.put(("acct_done", (name, bool(ok))))
+        self.inbox.put(("log", "Launch All finished."))
+
+    # --- Lite / performance tab ---------------------------------------------------
+    def _build_lite_tab(self, frame) -> None:
+        self.lite_auto = tk.BooleanVar(value=False)
+        self.lite_fps_var = tk.StringVar(value="30")
+        self.lite_res_var = tk.StringVar(value="1.0")
+        self.lite_far_var = tk.StringVar(value="0")
+
+        top = ctk.CTkFrame(frame, fg_color="transparent")
+        top.pack(fill="x", padx=12, pady=(12, 4))
+        ctk.CTkButton(top, text="Rescan", width=72,
+                      command=self._lite_rescan).pack(side="left")
+        ctk.CTkSwitch(top, text="Auto-inject on scan",
+                      variable=self.lite_auto).pack(side="left", padx=12)
+
+        glob = ctk.CTkFrame(frame, fg_color=ROW_BG, corner_radius=8)
+        glob.pack(fill="x", padx=12, pady=(2, 8))
+        ctk.CTkLabel(glob, text="FPS", text_color=MUTED).grid(row=0, column=0, padx=(12, 4), pady=10)
+        ctk.CTkEntry(glob, textvariable=self.lite_fps_var, width=52).grid(row=0, column=1, padx=(0, 12))
+        ctk.CTkLabel(glob, text="Res", text_color=MUTED).grid(row=0, column=2, padx=(0, 4))
+        ctk.CTkOptionMenu(glob, values=["1.0", "0.8", "0.6", "0.5", "0.4"],
+                          variable=self.lite_res_var, width=72).grid(row=0, column=3, padx=(0, 12))
+        ctk.CTkLabel(glob, text="Far", text_color=MUTED).grid(row=0, column=4, padx=(0, 4))
+        ctk.CTkEntry(glob, textvariable=self.lite_far_var, width=60).grid(row=0, column=5, padx=(0, 12))
+        ctk.CTkButton(glob, text="Apply to all", width=92,
+                      command=self._lite_apply_global).grid(row=0, column=6, padx=(0, 12), pady=10)
+
+        self.lite_list = ctk.CTkScrollableFrame(frame, fg_color="transparent")
+        self.lite_list.pack(fill="both", expand=True, padx=8, pady=(0, 6))
+        ctk.CTkLabel(frame, wraplength=320, justify="left", text_color=MUTED, text=(
+            "Inject litebox into each game window, then:  Render off = world stops drawing "
+            "(GPU ~0, the bot keeps running) · Lite = low quality/shadows + FPS cap · "
+            "Res < 1.0 = dynamic resolution · Far = render distance (m, 0 = off).  "
+            "Hide / Suspend save compositor / CPU. RAM is a hard per-instance cost — unchanged."
+        )).pack(anchor="w", padx=12, pady=(0, 10))
+        self._render_lite()
+
+    def _lite_rescan(self) -> None:
+        self.refresh()
+        self._render_lite()
+
+    def _lite_windows(self) -> list:
+        wins = [w for w in self.windows if w.alive]
+        game = [w for w in wins if "tym" in (w.process or "").lower()]
+        return game or wins
+
+    def _render_lite(self) -> None:
+        if not hasattr(self, "lite_list"):
+            return
+        for child in self.lite_list.winfo_children():
+            child.destroy()
+        self.lite_rows = {}
+        wins = self._lite_windows()
+        live = {w.pid for w in wins}
+        for pid in list(self.lite_ctl):
+            if pid not in live:
+                self.lite_ctl.pop(pid, None)
+                self.lite_hidden.discard(pid)
+                self.lite_suspended.discard(pid)
+        if not wins:
+            ctk.CTkLabel(self.lite_list, text="No game window — launch one, then Rescan.",
+                         text_color=MUTED).pack(pady=24)
+            return
+        for w in wins:
+            self._lite_row(w)
+
+    def _lite_row(self, w) -> None:
+        pid = w.pid
+        injected = pid in self.lite_ctl
+        row = ctk.CTkFrame(self.lite_list, fg_color=ROW_BG, corner_radius=8)
+        row.pack(fill="x", pady=3, padx=2)
+        row.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(row, text=(w.title or "(no title)"), anchor="w",
+                     font=ctk.CTkFont(size=13, weight="bold")).grid(
+            row=0, column=0, sticky="w", padx=12, pady=(8, 0))
+        ctk.CTkLabel(row, text=f"{w.process}  ·  pid {pid}", anchor="w",
+                     text_color=MUTED, font=ctk.CTkFont(size=11)).grid(
+            row=1, column=0, sticky="w", padx=12, pady=(0, 8))
+
+        render_v = tk.BooleanVar(value=self.lite_ctl[pid].render if injected else True)
+        lite_v = tk.BooleanVar(value=self.lite_ctl[pid].lite if injected else True)
+        rsw = ctk.CTkSwitch(row, text="Render", variable=render_v, width=66,
+                            command=lambda p=pid, v=render_v: self._lite_set(p, render=v.get()))
+        rsw.grid(row=0, column=1, rowspan=2, padx=6)
+        lsw = ctk.CTkSwitch(row, text="Lite", variable=lite_v, width=52,
+                            command=lambda p=pid, v=lite_v: self._lite_set(p, lite=v.get()))
+        lsw.grid(row=0, column=2, rowspan=2, padx=6)
+        hide_btn = ctk.CTkButton(row, text="Show" if pid in self.lite_hidden else "Hide",
+                                 width=54, fg_color="transparent", border_width=1,
+                                 command=lambda ww=w: self._lite_toggle_hide(ww))
+        hide_btn.grid(row=0, column=3, rowspan=2, padx=3)
+        susp_btn = ctk.CTkButton(row, text="Resume" if pid in self.lite_suspended else "Suspend",
+                                 width=74, fg_color="transparent", border_width=1,
+                                 command=lambda p=pid: self._lite_toggle_suspend(p))
+        susp_btn.grid(row=0, column=4, rowspan=2, padx=3)
+        inj_btn = ctk.CTkButton(row, text="Injected" if injected else "Inject", width=74,
+                                state="disabled" if injected else "normal",
+                                command=lambda ww=w: self._lite_inject(ww))
+        inj_btn.grid(row=0, column=5, rowspan=2, padx=(3, 10))
+        if not injected:
+            rsw.configure(state="disabled")
+            lsw.configure(state="disabled")
+        self.lite_rows[pid] = {"render": render_v, "lite": lite_v, "inject": inj_btn,
+                               "rsw": rsw, "lsw": lsw, "hide": hide_btn, "susp": susp_btn}
+
+    def _lite_global(self) -> dict:
+        try:
+            fps = int(float(self.lite_fps_var.get()))
+        except ValueError:
+            fps = 30
+        try:
+            res = float(self.lite_res_var.get())
+        except ValueError:
+            res = 1.0
+        try:
+            far = int(float(self.lite_far_var.get()))
+        except ValueError:
+            far = 0
+        return {"fps": max(1, fps), "resscale": res, "farclip": max(0, far)}
+
+    def _lite_inject(self, w) -> None:
+        pid = w.pid
+        if pid in self._lite_injecting or pid in self.lite_ctl:
+            return
+        self._lite_injecting.add(pid)
+        info = self.lite_rows.get(pid)
+        if info:
+            info["inject"].configure(state="disabled", text="…")
+        threading.Thread(target=self._lite_inject_worker, args=(pid,), daemon=True).start()
+
+    def _lite_inject_worker(self, pid: int) -> None:
+        try:
+            lightweight.inject(pid)
+            self.inbox.put(("lite_injected", pid))
+        except Exception as exc:
+            self.inbox.put(("log", f"[perf] inject pid {pid} failed: {exc}"))
+            self.inbox.put(("lite_failed", pid))
+
+    def _on_lite_injected(self, pid: int) -> None:
+        g = self._lite_global()
+        ctl = lightweight.LiteController(pid, render=True, lite=True, **g)
+        try:
+            ctl.write()
+        except OSError as exc:
+            self.log(f"[perf] control write failed for pid {pid}: {exc}")
+            return
+        self.lite_ctl[pid] = ctl
+        self.log(f"[perf] injected pid {pid}  (fps={g['fps']} res={g['resscale']} far={g['farclip']}).")
+        self._render_lite()
+
+    def _lite_set(self, pid: int, **kw) -> None:
+        ctl = self.lite_ctl.get(pid)
+        if not ctl:
+            return
+        try:
+            ctl.set(**kw)
+        except OSError as exc:
+            self.log(f"[perf] write failed for pid {pid}: {exc}")
+            return
+        self.log(f"[perf] pid {pid}: " + ", ".join(f"{k}={v}" for k, v in kw.items()))
+
+    def _lite_apply_global(self) -> None:
+        g = self._lite_global()
+        if not self.lite_ctl:
+            self.log("[perf] nothing injected yet.")
+            return
+        for ctl in self.lite_ctl.values():
+            try:
+                ctl.set(**g)
+            except OSError:
+                pass
+        self.log(f"[perf] applied to {len(self.lite_ctl)} instance(s): "
+                 f"fps={g['fps']} res={g['resscale']} far={g['farclip']}.")
+
+    def _lite_toggle_hide(self, w) -> None:
+        pid = w.pid
+        if pid in self.lite_hidden:
+            lightweight.unhide_window(w.hwnd)
+            self.lite_hidden.discard(pid)
+            self.log(f"[perf] pid {pid} shown.")
+        else:
+            lightweight.hide_window(w.hwnd)
+            self.lite_hidden.add(pid)
+            self.log(f"[perf] pid {pid} hidden.")
+        info = self.lite_rows.get(pid)
+        if info:
+            info["hide"].configure(text="Show" if pid in self.lite_hidden else "Hide")
+
+    def _lite_toggle_suspend(self, pid: int) -> None:
+        if pid in self.lite_suspended:
+            ok = lightweight.resume_process(pid)
+            self.lite_suspended.discard(pid)
+            self.log(f"[perf] pid {pid} resumed." if ok else f"[perf] resume pid {pid} failed.")
+        else:
+            ok = lightweight.suspend_process(pid)
+            if ok:
+                self.lite_suspended.add(pid)
+            self.log(f"[perf] pid {pid} suspended." if ok else f"[perf] suspend pid {pid} failed.")
+        info = self.lite_rows.get(pid)
+        if info:
+            info["susp"].configure(text="Resume" if pid in self.lite_suspended else "Suspend")
+
+    def _lite_autoinject(self) -> None:
+        for w in self._lite_windows():
+            if w.pid not in self.lite_ctl and w.pid not in self._lite_injecting:
+                self._lite_inject(w)
+
     # --- helpers --------------------------------------------------------------------
     def log(self, text: str) -> None:
         stamp = time.strftime("%H:%M:%S")
@@ -321,6 +791,9 @@ class App:
         if self._selected_hwnd not in hwnds:
             self._selected_hwnd = None
         self._render_list()
+        if getattr(self, "lite_auto", None) is not None and self.lite_auto.get():
+            self._lite_autoinject()
+        self._render_lite()
         self.log(f"Found {len(self.windows)} window(s).")
         if not self.windows and not self.include_all.get():
             self.log("No emulator detected. Turn on 'All windows' or type a title filter.")
@@ -386,7 +859,7 @@ class App:
         self.engine.sync_enabled = False
         if self.engine.inject_mode:
             self.engine.clear_injection()
-        self.sync_button.configure(text="Start Sync", fg_color=["#3a7ebf", "#1f538d"], hover_color=["#325882", "#14375e"])
+        self.sync_button.configure(text="Start Sync", fg_color=ACCENT, hover_color=ACCENT_HOVER)
         self.log("Sync stopped.")
 
     def _apply_move_setting(self) -> None:
@@ -513,6 +986,18 @@ class App:
                      "stop_playback": self.stop_macro}[text]()
                 elif kind == "armed":
                     self._on_armed(text)
+                elif kind == "acct_status":
+                    self._set_acct_status(text[0], text[1])
+                elif kind == "acct_done":
+                    nm, ok = text
+                    self._set_acct_status(nm, "logged in" if ok else "failed", OK if ok else WARN)
+                    self._set_launch_enabled(nm, True)
+                elif kind == "lite_injected":
+                    self._lite_injecting.discard(text)
+                    self._on_lite_injected(text)
+                elif kind == "lite_failed":
+                    self._lite_injecting.discard(text)
+                    self._render_lite()
                 else:
                     self.log(text)
         except queue.Empty:
@@ -540,10 +1025,29 @@ class App:
             pass
         config.save(s)
 
+    def _lite_release_all(self) -> None:
+        """Don't leave any instance frozen, hidden, or black when the app exits."""
+        for pid in list(self.lite_suspended):
+            lightweight.resume_process(pid)
+        self.lite_suspended.clear()
+        for w in self.windows:
+            if w.pid in self.lite_hidden:
+                try:
+                    lightweight.unhide_window(w.hwnd)
+                except Exception:
+                    pass
+        self.lite_hidden.clear()
+        for ctl in self.lite_ctl.values():
+            try:
+                ctl.set(render=True)  # restore world rendering (litebox stays loaded)
+            except OSError:
+                pass
+
     def on_close(self) -> None:
         self.stop_macro()
         self.engine.sync_enabled = False
         self.engine.close_injection()
+        self._lite_release_all()
         self.renamer.restore()
         try:
             self._save_settings()
@@ -553,8 +1057,7 @@ class App:
 
 
 def main() -> None:
-    ctk.set_appearance_mode("dark")
-    ctk.set_default_color_theme("blue")
+    _apply_modern_theme()
     root = ctk.CTk()
     App(root)
     root.mainloop()

@@ -16,6 +16,11 @@ settings.json
 macros/
 *.log
 
+# Secrets — NEVER commit (real account credentials / live login sessions)
+accounts.dat
+accounts*.json
+login_profiles/
+
 # OS
 Thumbs.db
 desktop.ini
